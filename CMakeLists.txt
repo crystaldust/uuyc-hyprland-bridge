@@ -1,0 +1,116 @@
+cmake_minimum_required(VERSION 3.22)
+project(uuyc-hyprland-bridge VERSION 0.1.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
+
+option(BUILD_SELFTEST "Build standalone D-Bus selftest executable" OFF)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(HYPRLAND REQUIRED hyprland)
+pkg_check_modules(GIO REQUIRED gio-2.0 gio-unix-2.0 glib-2.0 gobject-2.0)
+pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
+pkg_check_modules(WAYLAND_CLIENT REQUIRED wayland-client)
+pkg_check_modules(XKBCOMMON REQUIRED xkbcommon)
+
+find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
+
+set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${GEN_DIR}")
+
+set(VPTR_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-virtual-pointer-unstable-v1.xml")
+set(VKBD_XML "${CMAKE_CURRENT_SOURCE_DIR}/protocols/virtual-keyboard-unstable-v1.xml")
+
+add_custom_command(
+  OUTPUT "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+         "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-protocol.c"
+  COMMAND "${WAYLAND_SCANNER}" client-header "${VPTR_XML}" "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-client-protocol.h"
+  COMMAND "${WAYLAND_SCANNER}" private-code "${VPTR_XML}" "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-protocol.c"
+  DEPENDS "${VPTR_XML}"
+)
+
+add_custom_command(
+  OUTPUT "${GEN_DIR}/virtual-keyboard-unstable-v1-client-protocol.h"
+         "${GEN_DIR}/virtual-keyboard-unstable-v1-protocol.c"
+  COMMAND "${WAYLAND_SCANNER}" client-header "${VKBD_XML}" "${GEN_DIR}/virtual-keyboard-unstable-v1-client-protocol.h"
+  COMMAND "${WAYLAND_SCANNER}" private-code "${VKBD_XML}" "${GEN_DIR}/virtual-keyboard-unstable-v1-protocol.c"
+  DEPENDS "${VKBD_XML}"
+)
+
+add_library(uuyc-hyprland-bridge SHARED
+  src/plugin.cpp
+  src/hypr_monitors.cpp
+  src/virtual_input.cpp
+  src/bridge.cpp
+  "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-protocol.c"
+  "${GEN_DIR}/virtual-keyboard-unstable-v1-protocol.c"
+)
+
+set_target_properties(uuyc-hyprland-bridge PROPERTIES
+  PREFIX ""
+  CXX_VISIBILITY_PRESET hidden
+  C_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+)
+
+target_include_directories(uuyc-hyprland-bridge PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+  "${GEN_DIR}"
+  ${HYPRLAND_INCLUDE_DIRS}
+  ${GIO_INCLUDE_DIRS}
+  ${JSON_GLIB_INCLUDE_DIRS}
+  ${WAYLAND_CLIENT_INCLUDE_DIRS}
+  ${XKBCOMMON_INCLUDE_DIRS}
+)
+
+target_compile_options(uuyc-hyprland-bridge PRIVATE
+  ${HYPRLAND_CFLAGS_OTHER}
+  -fno-gnu-unique
+  -Wall -Wextra -Wno-unused-parameter
+)
+
+target_link_libraries(uuyc-hyprland-bridge PRIVATE
+  ${GIO_LIBRARIES}
+  ${JSON_GLIB_LIBRARIES}
+  ${WAYLAND_CLIENT_LIBRARIES}
+  ${XKBCOMMON_LIBRARIES}
+)
+
+install(TARGETS uuyc-hyprland-bridge
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/uuyc-hyprland-bridge"
+)
+
+install(FILES LICENSE
+  DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/${PROJECT_NAME}"
+)
+
+if(BUILD_SELFTEST)
+  add_executable(bridge-selftest
+    src/selftest.cpp
+    src/hypr_monitors.cpp
+    src/virtual_input.cpp
+    src/bridge.cpp
+    "${GEN_DIR}/wlr-virtual-pointer-unstable-v1-protocol.c"
+    "${GEN_DIR}/virtual-keyboard-unstable-v1-protocol.c"
+  )
+
+  target_include_directories(bridge-selftest PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${GEN_DIR}"
+    ${GIO_INCLUDE_DIRS}
+    ${JSON_GLIB_INCLUDE_DIRS}
+    ${WAYLAND_CLIENT_INCLUDE_DIRS}
+    ${XKBCOMMON_INCLUDE_DIRS}
+  )
+
+  target_link_libraries(bridge-selftest PRIVATE
+    ${GIO_LIBRARIES}
+    ${JSON_GLIB_LIBRARIES}
+    ${WAYLAND_CLIENT_LIBRARIES}
+    ${XKBCOMMON_LIBRARIES}
+  )
+endif()

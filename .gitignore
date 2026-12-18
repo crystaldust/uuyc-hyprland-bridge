@@ -1,0 +1,4 @@
+/build/
+/*.pkg.tar.*
+*.o
+*.so
