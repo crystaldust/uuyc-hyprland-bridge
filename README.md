@@ -13,6 +13,7 @@ On Wayland, the official `uuyc_server` daemon only implements GNOME/Mutter's pri
   - Subscribes to Hyprland event socket (`.socket2.sock`) and emits `MonitorsChanged` dynamically on monitor hotplug, scale, or config reloads.
 - **`org.gnome.Mutter.ScreenCast`** (`/org/gnome/Mutter/ScreenCast`)
   - Creates non-interactive PipeWire screen-capture streams per monitor via `xdg-desktop-portal-hyprland` (`restore_data` v3) without repeated share-picker prompts, with embedded cursor support.
+  - Automatically wakes DPMS-blanked displays (and keeps them awake while a remote PipeWire stream is active) so remote sessions never stall waiting for an initial frame when the screen is locked and powered off.
 - **`org.gnome.Mutter.RemoteDesktop`** (`/org/gnome/Mutter/RemoteDesktop`)
   - Injects keyboard keycodes/keysyms (with live XKB layout & CapsLock/NumLock tracking), mouse buttons, relative & multi-monitor absolute pointer motion, and smooth/discrete scroll events via `zwp_virtual_keyboard_v1` and `zwlr_virtual_pointer_v1`.
 
@@ -69,7 +70,7 @@ hyprctl plugin load /usr/lib/uuyc-hyprland-bridge/uuyc-hyprland-bridge.so
 ### Dependencies
 
 - `hyprland` (headers & `hyprland.pc`)
-- `xdg-desktop-portal-hyprland` & `pipewire` (runtime screen capture)
+- `xdg-desktop-portal-hyprland` & `pipewire` / `libpipewire` (`libpipewire-0.3.pc`, screen capture & stream-state DPMS wake)
 - `glib2`, `json-glib`, `wayland`, `libxkbcommon`
 - `cmake`, `pkgconf`
 

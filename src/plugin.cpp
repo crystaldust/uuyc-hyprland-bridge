@@ -22,7 +22,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         .name        = "uuyc-hyprland-bridge",
         .description = "D-Bus DisplayConfig/ScreenCast/RemoteDesktop adapter for UU Remote on Hyprland",
         .author      = "crystaldust",
-        .version     = "0.1.0",
+        .version     = "0.1.1",
     };
 }
 

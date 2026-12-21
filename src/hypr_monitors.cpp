@@ -147,9 +147,10 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
         info.scale       = json_object_has_member(obj, "scale") ? json_object_get_double_member(obj, "scale") : 1.0;
         if (info.scale <= 0.1)
             info.scale = 1.0;
-        info.transform = json_object_has_member(obj, "transform") ? static_cast<uint32_t>(json_object_get_int_member(obj, "transform")) : 0;
-        info.focused   = json_object_has_member(obj, "focused") ? json_object_get_boolean_member(obj, "focused") : false;
-        info.isBuiltin = isBuiltinConnector(info.connector);
+        info.transform  = json_object_has_member(obj, "transform") ? static_cast<uint32_t>(json_object_get_int_member(obj, "transform")) : 0;
+        info.focused    = json_object_has_member(obj, "focused") ? (json_object_get_boolean_member(obj, "focused") != FALSE) : false;
+        info.dpmsStatus = json_object_has_member(obj, "dpmsStatus") ? (json_object_get_boolean_member(obj, "dpmsStatus") != FALSE) : true;
+        info.isBuiltin  = isBuiltinConnector(info.connector);
 
         MonitorMode cur;
         cur.width       = info.width;
@@ -198,6 +199,37 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
 
     g_object_unref(parser);
     return result;
+}
+
+bool wakeHyprlandMonitorsIfNeeded() {
+    std::string dir = resolveHyprlandSocketDir();
+    if (dir.empty())
+        return false;
+
+    auto monitors = queryHyprlandMonitors();
+    if (monitors.empty())
+        return false;
+
+    bool anyOff = false;
+    for (const auto& m : monitors) {
+        if (!m.dpmsStatus) {
+            anyOff = true;
+            break;
+        }
+    }
+    if (!anyOff)
+        return false;
+
+    std::string sockPath = dir + "/.socket.sock";
+    auto        isOk     = [](const std::string& reply) {
+        size_t pos = reply.find_first_not_of(" \t\r\n");
+        return pos != std::string::npos && reply.compare(pos, 2, "ok") == 0;
+    };
+
+    if (isOk(requestHyprSocket(sockPath, "dispatch hl.dsp.dpms({ action = \"enable\" })")))
+        return true;
+
+    return isOk(requestHyprSocket(sockPath, "dispatch dpms on"));
 }
 
 std::string queryActiveXkbLayout() {

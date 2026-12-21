@@ -1,6 +1,7 @@
 #include "bridge.hpp"
 
 #include <glib-unix.h>
+#include <pipewire/pipewire.h>
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <set>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -281,6 +283,32 @@ gboolean hyprEventCallback(gint, GIOCondition cond, gpointer userData) {
     return static_cast<BridgeService*>(userData)->onHyprEventFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
 }
 
+gboolean pipeWireFdCallback(gint, GIOCondition cond, gpointer userData) {
+    return static_cast<BridgeService*>(userData)->onPipeWireFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+gboolean pipeWireKeepAwakeCallback(gpointer userData) {
+    static_cast<BridgeService*>(userData)->ensureMonitorsAwake(false);
+    return G_SOURCE_CONTINUE;
+}
+
+void rearmOmarchyLockBlankAsync() {
+    gchar* omarchyShell = g_find_program_in_path("omarchy-shell");
+    if (!omarchyShell)
+        return;
+    gchar* argv[] = {
+        omarchyShell,
+        const_cast<gchar*>("-q"),
+        const_cast<gchar*>("lock"),
+        const_cast<gchar*>("wake"),
+        nullptr,
+    };
+    g_spawn_async(nullptr, argv, nullptr,
+                  static_cast<GSpawnFlags>(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+                  nullptr, nullptr, nullptr, nullptr);
+    g_free(omarchyShell);
+}
+
 bool requestBusName(GDBusConnection* conn, const char* busName) {
     GError*   err = nullptr;
     GVariant* res = g_dbus_connection_call_sync(
@@ -311,13 +339,301 @@ void releaseBusName(GDBusConnection* conn, const char* busName) {
 
 } // namespace
 
+struct BridgeService::PwWatchState {
+    struct BoundNode {
+        BridgeService* service = nullptr;
+        uint32_t       id      = 0;
+        pw_proxy*      proxy   = nullptr;
+        spa_hook       nodeListener{};
+        spa_hook       proxyListener{};
+        bool           running = false;
+    };
+
+    pw_loop*     loop            = nullptr;
+    pw_context*  context         = nullptr;
+    pw_core*     core            = nullptr;
+    pw_registry* registry        = nullptr;
+    spa_hook     registryListener{};
+    GSource*     fdSource        = nullptr;
+    GSource*     keepAwakeSource = nullptr;
+    bool         needsFlush      = false;
+
+    std::set<uint32_t>                             trackedNodes;
+    std::set<uint32_t>                             availableNodeGlobals;
+    std::map<uint32_t, std::unique_ptr<BoundNode>> boundNodes;
+
+    static void destroyBoundNode(BoundNode& bn) {
+        if (bn.proxy) {
+            pw_proxy* p = bn.proxy;
+            bn.proxy    = nullptr;
+            spa_hook_remove(&bn.nodeListener);
+            spa_hook_remove(&bn.proxyListener);
+            pw_proxy_destroy(p);
+        }
+    }
+};
+
 BridgeService& BridgeService::instance() {
     static BridgeService inst;
     return inst;
 }
 
+BridgeService::BridgeService() = default;
+
 BridgeService::~BridgeService() {
     stop();
+}
+
+void BridgeService::ensureMonitorsAwake(bool throttled) {
+    int64_t now = g_get_monotonic_time();
+    if (throttled && (now - lastInputDpmsCheckUs_ < 500'000))
+        return;
+    lastInputDpmsCheckUs_ = now;
+    wakeHyprlandMonitorsIfNeeded();
+}
+
+void BridgeService::initPipeWireWatch() {
+    if (pwWatch_ || !mainCtx_)
+        return;
+
+    static std::once_flag s_pwInitOnce;
+    std::call_once(s_pwInitOnce, []() { pw_init(nullptr, nullptr); });
+
+    auto state = std::make_unique<PwWatchState>();
+    state->loop = pw_loop_new(nullptr);
+    if (!state->loop)
+        return;
+
+    state->context = pw_context_new(state->loop, nullptr, 0);
+    if (!state->context) {
+        pw_loop_destroy(state->loop);
+        return;
+    }
+
+    state->core = pw_context_connect(state->context, nullptr, 0);
+    if (!state->core) {
+        pw_context_destroy(state->context);
+        pw_loop_destroy(state->loop);
+        return;
+    }
+
+    state->registry = pw_core_get_registry(state->core, PW_VERSION_REGISTRY, 0);
+    if (!state->registry) {
+        pw_core_disconnect(state->core);
+        pw_context_destroy(state->context);
+        pw_loop_destroy(state->loop);
+        return;
+    }
+
+    pwWatch_ = std::move(state);
+
+    static pw_registry_events s_regEvents{};
+    s_regEvents.version = PW_VERSION_REGISTRY_EVENTS;
+    s_regEvents.global  = [](void* data, uint32_t id, uint32_t, const char* type, uint32_t, const spa_dict*) {
+        auto* self = static_cast<BridgeService*>(data);
+        if (!self->pwWatch_ || !type)
+            return;
+        if (std::strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
+            self->pwWatch_->availableNodeGlobals.insert(id);
+            self->syncPipeWireNodeBindings();
+        }
+    };
+    s_regEvents.global_remove = [](void* data, uint32_t id) {
+        auto* self = static_cast<BridgeService*>(data);
+        if (!self->pwWatch_)
+            return;
+        if (self->pwWatch_->availableNodeGlobals.erase(id) > 0) {
+            self->syncPipeWireNodeBindings();
+        }
+    };
+
+    pw_registry_add_listener(pwWatch_->registry, &pwWatch_->registryListener, &s_regEvents, this);
+
+    pw_loop_enter(pwWatch_->loop);
+
+    int pwFd = pw_loop_get_fd(pwWatch_->loop);
+    if (pwFd >= 0) {
+        pwWatch_->fdSource = g_unix_fd_source_new(pwFd, static_cast<GIOCondition>(G_IO_IN | G_IO_ERR | G_IO_HUP));
+        g_source_set_callback(pwWatch_->fdSource, G_SOURCE_FUNC(pipeWireFdCallback), this, nullptr);
+        g_source_attach(pwWatch_->fdSource, mainCtx_);
+    }
+
+    do {
+        pwWatch_->needsFlush = false;
+        pw_loop_iterate(pwWatch_->loop, 0);
+    } while (pwWatch_ && pwWatch_->loop && pwWatch_->needsFlush);
+}
+
+void BridgeService::shutdownPipeWireWatch() {
+    if (!pwWatch_)
+        return;
+
+    if (pwWatch_->keepAwakeSource) {
+        g_source_destroy(pwWatch_->keepAwakeSource);
+        g_source_unref(pwWatch_->keepAwakeSource);
+        pwWatch_->keepAwakeSource = nullptr;
+    }
+    if (pwWatch_->fdSource) {
+        g_source_destroy(pwWatch_->fdSource);
+        g_source_unref(pwWatch_->fdSource);
+        pwWatch_->fdSource = nullptr;
+    }
+
+    for (auto& [id, bn] : pwWatch_->boundNodes)
+        PwWatchState::destroyBoundNode(*bn);
+    pwWatch_->boundNodes.clear();
+
+    if (pwWatch_->registry) {
+        spa_hook_remove(&pwWatch_->registryListener);
+        pw_proxy_destroy(reinterpret_cast<pw_proxy*>(pwWatch_->registry));
+        pwWatch_->registry = nullptr;
+    }
+    if (pwWatch_->core) {
+        pw_core_disconnect(pwWatch_->core);
+        pwWatch_->core = nullptr;
+    }
+    if (pwWatch_->context) {
+        pw_context_destroy(pwWatch_->context);
+        pwWatch_->context = nullptr;
+    }
+    if (pwWatch_->loop) {
+        pw_loop_leave(pwWatch_->loop);
+        pw_loop_destroy(pwWatch_->loop);
+        pwWatch_->loop = nullptr;
+    }
+
+    pwWatch_.reset();
+}
+
+bool BridgeService::onPipeWireFd(GIOCondition cond) {
+    if (!pwWatch_ || !pwWatch_->loop || (cond & (G_IO_ERR | G_IO_HUP))) {
+        if (pwWatch_)
+            pwWatch_->fdSource = nullptr;
+        shutdownPipeWireWatch();
+        return false;
+    }
+    do {
+        pwWatch_->needsFlush = false;
+        pw_loop_iterate(pwWatch_->loop, 0);
+    } while (pwWatch_ && pwWatch_->loop && pwWatch_->needsFlush);
+    return true;
+}
+
+void BridgeService::trackPipeWireNode(uint32_t nodeId) {
+    if (!pwWatch_ || nodeId == 0)
+        return;
+    pwWatch_->trackedNodes.insert(nodeId);
+    syncPipeWireNodeBindings();
+    while (pwWatch_ && pwWatch_->loop && pwWatch_->needsFlush) {
+        pwWatch_->needsFlush = false;
+        pw_loop_iterate(pwWatch_->loop, 0);
+    }
+}
+
+void BridgeService::untrackPipeWireNode(uint32_t nodeId) {
+    if (!pwWatch_ || nodeId == 0)
+        return;
+    pwWatch_->trackedNodes.erase(nodeId);
+    syncPipeWireNodeBindings();
+    while (pwWatch_ && pwWatch_->loop && pwWatch_->needsFlush) {
+        pwWatch_->needsFlush = false;
+        pw_loop_iterate(pwWatch_->loop, 0);
+    }
+}
+
+void BridgeService::updatePipeWireKeepAwake() {
+    if (!pwWatch_)
+        return;
+
+    bool anyRunning = false;
+    for (const auto& [id, bn] : pwWatch_->boundNodes) {
+        if (bn->running) {
+            anyRunning = true;
+            break;
+        }
+    }
+
+    if (anyRunning && !pwWatch_->keepAwakeSource && mainCtx_) {
+        pwWatch_->keepAwakeSource = g_timeout_source_new_seconds(2);
+        g_source_set_callback(pwWatch_->keepAwakeSource, pipeWireKeepAwakeCallback, this, nullptr);
+        g_source_attach(pwWatch_->keepAwakeSource, mainCtx_);
+    } else if (!anyRunning && pwWatch_->keepAwakeSource) {
+        g_source_destroy(pwWatch_->keepAwakeSource);
+        g_source_unref(pwWatch_->keepAwakeSource);
+        pwWatch_->keepAwakeSource = nullptr;
+    }
+}
+
+void BridgeService::syncPipeWireNodeBindings() {
+    if (!pwWatch_ || !pwWatch_->registry)
+        return;
+
+    bool removedRunning = false;
+    for (auto it = pwWatch_->boundNodes.begin(); it != pwWatch_->boundNodes.end();) {
+        uint32_t id = it->first;
+        if (!pwWatch_->trackedNodes.contains(id) || !pwWatch_->availableNodeGlobals.contains(id)) {
+            if (it->second->running)
+                removedRunning = true;
+            PwWatchState::destroyBoundNode(*it->second);
+            it                   = pwWatch_->boundNodes.erase(it);
+            pwWatch_->needsFlush = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removedRunning)
+        updatePipeWireKeepAwake();
+
+    static pw_node_events s_nodeEvents{};
+    s_nodeEvents.version = PW_VERSION_NODE_EVENTS;
+    s_nodeEvents.info    = [](void* data, const pw_node_info* info) {
+        auto* bn = static_cast<PwWatchState::BoundNode*>(data);
+        if (!bn || !bn->service || !info)
+            return;
+        bool nowRunning = (info->state == PW_NODE_STATE_RUNNING);
+        if (nowRunning && !bn->running) {
+            bn->running = true;
+            bn->service->ensureMonitorsAwake(false);
+            bn->service->updatePipeWireKeepAwake();
+        } else if (!nowRunning && bn->running) {
+            bn->running = false;
+            bn->service->updatePipeWireKeepAwake();
+            if (bn->service->pwWatch_ && !bn->service->pwWatch_->keepAwakeSource) {
+                rearmOmarchyLockBlankAsync();
+            }
+        }
+    };
+
+    static pw_proxy_events s_proxyEvents{};
+    s_proxyEvents.version = PW_VERSION_PROXY_EVENTS;
+    s_proxyEvents.destroy = [](void* data) {
+        auto* bn = static_cast<PwWatchState::BoundNode*>(data);
+        if (!bn || !bn->proxy)
+            return;
+        bn->proxy = nullptr;
+        spa_hook_remove(&bn->nodeListener);
+        spa_hook_remove(&bn->proxyListener);
+    };
+
+    for (uint32_t id : pwWatch_->trackedNodes) {
+        if (!pwWatch_->availableNodeGlobals.contains(id) || pwWatch_->boundNodes.contains(id))
+            continue;
+
+        auto* proxy = static_cast<pw_proxy*>(
+            pw_registry_bind(pwWatch_->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0));
+        if (!proxy)
+            continue;
+
+        auto bn     = std::make_unique<PwWatchState::BoundNode>();
+        bn->service = this;
+        bn->id      = id;
+        bn->proxy   = proxy;
+
+        pw_node_add_listener(reinterpret_cast<pw_node*>(proxy), &bn->nodeListener, &s_nodeEvents, bn.get());
+        pw_proxy_add_listener(proxy, &bn->proxyListener, &s_proxyEvents, bn.get());
+        pwWatch_->boundNodes[id] = std::move(bn);
+        pwWatch_->needsFlush     = true;
+    }
 }
 
 void BridgeService::start() {
@@ -575,6 +891,7 @@ void BridgeService::workerLoop() {
                 requestBusName(conn_, "org.gnome.Mutter.RemoteDesktop");
                 requestBusName(conn_, "org.gnome.Mutter.ScreenCast");
                 connectHyprEventSocket();
+                initPipeWireWatch();
                 g_main_loop_run(loop);
                 releaseBusName(conn_, "org.gnome.Mutter.ScreenCast");
                 releaseBusName(conn_, "org.gnome.Mutter.RemoteDesktop");
@@ -594,6 +911,7 @@ void BridgeService::workerLoop() {
     }
 
     unregisterAllObjects(true);
+    shutdownPipeWireWatch();
 
     if (conn_) {
         g_dbus_connection_flush_sync(conn_, nullptr, nullptr);
@@ -615,6 +933,7 @@ void BridgeService::workerLoop() {
 
 void BridgeService::handleDisplayMethod(GDBusMethodInvocation* inv, const char* method, GVariant* params) {
     if (std::strcmp(method, "GetCurrentState") == 0) {
+        ensureMonitorsAwake(false);
         refreshCachedMonitors();
 
         GVariantBuilder monitorsBuilder;
@@ -896,10 +1215,13 @@ bool BridgeService::startStreamPortal(StreamState& st) {
 
     st.pwNodeId = foundNode;
     st.started  = true;
+    trackPipeWireNode(foundNode);
     return true;
 }
 
 void BridgeService::closeStreamPortal(StreamState& st) {
+    if (st.pwNodeId != 0)
+        untrackPipeWireNode(st.pwNodeId);
     if (!st.xdphSessionPath.empty() && conn_) {
         GError*   err = nullptr;
         GVariant* res = g_dbus_connection_call_sync(
@@ -988,6 +1310,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "Start") == 0) {
+        ensureMonitorsAwake(false);
         virtualInput_.ensureConnected(mainCtx_);
         it->second->started = true;
 
@@ -1031,6 +1354,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyKeyboardKeycode") == 0) {
+        ensureMonitorsAwake(true);
         uint32_t keycode = 0;
         gboolean state   = FALSE;
         g_variant_get(params, "(ub)", &keycode, &state);
@@ -1041,11 +1365,13 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyKeyboardKeysym") == 0) {
+        ensureMonitorsAwake(true);
         g_dbus_method_invocation_return_value(inv, g_variant_new("()"));
         return;
     }
 
     if (std::strcmp(method, "NotifyPointerButton") == 0) {
+        ensureMonitorsAwake(true);
         int32_t  button = 0;
         gboolean state  = FALSE;
         g_variant_get(params, "(ib)", &button, &state);
@@ -1056,6 +1382,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyPointerMotionRelative") == 0) {
+        ensureMonitorsAwake(true);
         double dx = 0.0, dy = 0.0;
         g_variant_get(params, "(dd)", &dx, &dy);
         virtualInput_.ensureConnected(mainCtx_);
@@ -1065,6 +1392,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyPointerMotionAbsolute") == 0) {
+        ensureMonitorsAwake(true);
         const char* streamArg = nullptr;
         double      x = 0.0, y = 0.0;
         g_variant_get(params, "(&sdd)", &streamArg, &x, &y);
@@ -1128,6 +1456,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyPointerAxis") == 0) {
+        ensureMonitorsAwake(true);
         double   dx = 0.0, dy = 0.0;
         uint32_t flags = 0;
         g_variant_get(params, "(ddu)", &dx, &dy, &flags);
@@ -1138,6 +1467,7 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "NotifyPointerAxisDiscrete") == 0) {
+        ensureMonitorsAwake(true);
         g_dbus_method_invocation_return_value(inv, g_variant_new("()"));
         return;
     }
@@ -1253,6 +1583,7 @@ void BridgeService::handleScSessionMethod(const std::string& objPath, GDBusMetho
     }
 
     if (std::strcmp(method, "Start") == 0) {
+        ensureMonitorsAwake(false);
         it->second->started = true;
         std::vector<StreamState*> toEmit;
         for (const auto& spath : it->second->streamPaths) {
@@ -1293,6 +1624,7 @@ void BridgeService::handleScStreamMethod(const std::string& objPath, GDBusMethod
     }
 
     if (std::strcmp(method, "Start") == 0) {
+        ensureMonitorsAwake(false);
         bool wasStarted = it->second->started;
         if (!startStreamPortal(*it->second)) {
             g_dbus_method_invocation_return_dbus_error(
@@ -1324,6 +1656,7 @@ GVariant* BridgeService::handleScStreamGetProp(const std::string& objPath, const
         return nullptr;
 
     if (std::strcmp(prop, "Parameters") == 0) {
+        ensureMonitorsAwake(false);
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&b, "{sv}", "position", g_variant_new("(ii)", it->second->posX, it->second->posY));

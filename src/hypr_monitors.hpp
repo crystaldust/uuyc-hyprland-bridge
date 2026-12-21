@@ -30,11 +30,13 @@ struct MonitorInfo {
     uint32_t                 transform   = 0;
     bool                     isBuiltin   = false;
     bool                     focused     = false;
+    bool                     dpmsStatus  = true;
     std::vector<MonitorMode> modes;
 };
 
 std::string              resolveHyprlandSocketDir();
 std::vector<MonitorInfo> queryHyprlandMonitors();
+bool                     wakeHyprlandMonitorsIfNeeded();
 std::string              queryActiveXkbLayout();
 
 } // namespace uuyc_bridge

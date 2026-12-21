@@ -41,9 +41,14 @@ class BridgeService {
     GVariant* handleScStreamGetProp(const std::string& objPath, const char* prop);
 
     bool onHyprEventFd(GIOCondition cond);
+    bool onPipeWireFd(GIOCondition cond);
+    void ensureMonitorsAwake(bool throttled = false);
+    void updatePipeWireKeepAwake();
 
   private:
-    BridgeService() = default;
+    struct PwWatchState;
+
+    BridgeService();
     ~BridgeService();
 
     struct StreamState {
@@ -89,6 +94,11 @@ class BridgeService {
     void stopRdSession(const std::string& rdPath, bool emitClosed);
     void connectHyprEventSocket();
     void refreshCachedMonitors();
+    void initPipeWireWatch();
+    void shutdownPipeWireWatch();
+    void trackPipeWireNode(uint32_t nodeId);
+    void untrackPipeWireNode(uint32_t nodeId);
+    void syncPipeWireNodeBindings();
 
     std::atomic<bool> running_{false};
     std::thread       worker_;
@@ -121,6 +131,8 @@ class BridgeService {
     std::map<std::string, std::unique_ptr<StreamState>>    streams_;
 
     VirtualInput virtualInput_;
+    int64_t      lastInputDpmsCheckUs_ = 0;
+    std::unique_ptr<PwWatchState> pwWatch_;
 };
 
 } // namespace uuyc_bridge
