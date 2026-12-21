@@ -1465,11 +1465,12 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
         if (!matched && !streams_.empty())
             matched = streams_.begin()->second.get();
 
+        double sc = 1.0;
         if (matched) {
             connector = matched->connector;
             monX      = matched->posX;
             monY      = matched->posY;
-            double sc = matched->scale > 0.1 ? matched->scale : 1.0;
+            sc        = matched->scale > 0.1 ? matched->scale : 1.0;
             logicalW  = matched->width / sc;
             logicalH  = matched->height / sc;
         } else if (!cachedMonitors_.empty()) {
@@ -1477,22 +1478,30 @@ void BridgeService::handleRdSessionMethod(const std::string& objPath, GDBusMetho
             connector     = m.connector;
             monX          = m.x;
             monY          = m.y;
-            logicalW      = m.width / m.scale;
-            logicalH      = m.height / m.scale;
+            sc            = m.scale > 0.1 ? m.scale : 1.0;
+            logicalW      = m.width / sc;
+            logicalH      = m.height / sc;
         }
+
+        // uuyc_server sends absolute coordinates in PipeWire stream pixel space;
+        // convert to logical monitor space so fractional scaling aligns on both
+        // per-output and global virtual pointers.
+        double localX = x / sc;
+        double localY = y / sc;
 
         double minX = monX, minY = monY, maxX = monX + logicalW, maxY = monY + logicalH;
         for (const auto& m : cachedMonitors_) {
-            double lw = m.width / m.scale;
-            double lh = m.height / m.scale;
+            double ms = m.scale > 0.1 ? m.scale : 1.0;
+            double lw = m.width / ms;
+            double lh = m.height / ms;
             minX      = std::min<double>(minX, m.x);
             minY      = std::min<double>(minY, m.y);
             maxX      = std::max<double>(maxX, m.x + lw);
             maxY      = std::max<double>(maxY, m.y + lh);
         }
 
-        virtualInput_.pointerMotionAbsolute(connector, x, y, logicalW, logicalH,
-                                            (monX + x) - minX, (monY + y) - minY,
+        virtualInput_.pointerMotionAbsolute(connector, localX, localY, logicalW, logicalH,
+                                            (monX + localX) - minX, (monY + localY) - minY,
                                             std::max(1.0, maxX - minX), std::max(1.0, maxY - minY));
         g_dbus_method_invocation_return_value(inv, g_variant_new("()"));
         return;
@@ -1700,10 +1709,15 @@ GVariant* BridgeService::handleScStreamGetProp(const std::string& objPath, const
 
     if (std::strcmp(prop, "Parameters") == 0) {
         ensureMonitorsAwake(false);
+        // Mutter reports ScreenCast Stream.Parameters size in logical coordinates
+        // matching DisplayConfig layout-mode=1.
+        double  sc       = it->second->scale > 0.1 ? it->second->scale : 1.0;
+        int32_t logicalW = std::max<int32_t>(1, static_cast<int32_t>(std::lround(it->second->width / sc)));
+        int32_t logicalH = std::max<int32_t>(1, static_cast<int32_t>(std::lround(it->second->height / sc)));
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
         g_variant_builder_add(&b, "{sv}", "position", g_variant_new("(ii)", it->second->posX, it->second->posY));
-        g_variant_builder_add(&b, "{sv}", "size", g_variant_new("(ii)", it->second->width, it->second->height));
+        g_variant_builder_add(&b, "{sv}", "size", g_variant_new("(ii)", logicalW, logicalH));
         g_variant_builder_add(&b, "{sv}", "mapping-id", g_variant_new_string(it->second->connector.c_str()));
         return g_variant_builder_end(&b);
     }
