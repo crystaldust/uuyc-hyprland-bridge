@@ -1,13 +1,13 @@
 #include "hypr_monitors.hpp"
+#include "mini_json.hpp"
 
-#include <json-glib/json-glib.h>
-
+#include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <string_view>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -60,6 +60,36 @@ bool isBuiltinConnector(const std::string& name) {
     return name.starts_with("eDP") || name.starts_with("LVDS") || name.starts_with("DSI");
 }
 
+bool parseModeString(std::string_view mstr, int& mw, int& mh, double& mr) {
+    auto xPos  = mstr.find('x');
+    auto atPos = mstr.find('@', (xPos == std::string_view::npos) ? 0 : xPos + 1);
+    if (xPos == std::string_view::npos || atPos == std::string_view::npos)
+        return false;
+
+    std::string_view wPart = mstr.substr(0, xPos);
+    std::string_view hPart = mstr.substr(xPos + 1, atPos - (xPos + 1));
+    std::string_view rPart = mstr.substr(atPos + 1);
+    if (rPart.ends_with("Hz") || rPart.ends_with("hz"))
+        rPart.remove_suffix(2);
+
+    int w = 0, h = 0;
+    double r = 0.0;
+    auto [pw, ew] = std::from_chars(wPart.data(), wPart.data() + wPart.size(), w);
+    auto [ph, eh] = std::from_chars(hPart.data(), hPart.data() + hPart.size(), h);
+    auto [pr, er] = std::from_chars(rPart.data(), rPart.data() + rPart.size(), r);
+    if (ew != std::errc{} || pw != wPart.data() + wPart.size() ||
+        eh != std::errc{} || ph != hPart.data() + hPart.size() ||
+        er != std::errc{} || pr != rPart.data() + rPart.size()) {
+        return false;
+    }
+    if (w <= 0 || h <= 0 || r <= 0.0)
+        return false;
+    mw = w;
+    mh = h;
+    mr = r;
+    return true;
+}
+
 } // namespace
 
 std::string resolveHyprlandSocketDir() {
@@ -68,8 +98,9 @@ std::string resolveHyprlandSocketDir() {
     const char* sig        = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
 
     if (sig && *sig) {
-        std::string candidate = std::format("{}/hypr/{}", runtimeDir, sig);
-        if (std::filesystem::exists(candidate + "/.socket.sock"))
+        std::string     candidate = std::format("{}/hypr/{}", runtimeDir, sig);
+        std::error_code ec;
+        if (std::filesystem::exists(candidate + "/.socket.sock", ec))
             return candidate;
     }
 
@@ -102,54 +133,57 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
     if (raw.empty())
         return result;
 
-    GError*     err    = nullptr;
-    JsonParser* parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, raw.c_str(), static_cast<gssize>(raw.size()), &err)) {
-        if (err)
-            g_error_free(err);
-        g_object_unref(parser);
+    auto parsed = mini_json::parse(raw);
+    if (!parsed)
         return result;
-    }
 
-    JsonNode* root = json_parser_get_root(parser);
-    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) {
-        g_object_unref(parser);
+    const auto* arr = parsed->asArray();
+    if (!arr)
         return result;
-    }
 
-    JsonArray* arr = json_node_get_array(root);
-    guint      len = json_array_get_length(arr);
-    for (guint i = 0; i < len; ++i) {
-        JsonObject* obj = json_array_get_object_element(arr, i);
-        if (!obj)
+    for (const auto& elem : *arr) {
+        if (!elem.isObject())
             continue;
-        if (json_object_has_member(obj, "disabled") && json_object_get_boolean_member(obj, "disabled"))
+        if (const auto* dis = elem.find("disabled"); dis && dis->asBool(false))
             continue;
 
         MonitorInfo info;
-        auto        getStr = [&](const char* key, const char* fallback) -> std::string {
-            if (!json_object_has_member(obj, key))
-                return fallback;
-            const char* v = json_object_get_string_member(obj, key);
-            return (v && *v) ? std::string(v) : std::string(fallback);
+        auto        getStr = [&](std::string_view key, std::string_view fallback) -> std::string {
+            const auto* v = elem.find(key);
+            if (!v)
+                return std::string(fallback);
+            const auto* s = v->asStringPtr();
+            return (s && !s->empty()) ? *s : std::string(fallback);
+        };
+        auto getInt = [&](std::string_view key, int32_t fallback) -> int32_t {
+            const auto* v = elem.find(key);
+            return (v && v->isNumber()) ? static_cast<int32_t>(v->asInt(fallback)) : fallback;
+        };
+        auto getDouble = [&](std::string_view key, double fallback) -> double {
+            const auto* v = elem.find(key);
+            return (v && v->isNumber()) ? v->asDouble(fallback) : fallback;
+        };
+        auto getBool = [&](std::string_view key, bool fallback) -> bool {
+            const auto* v = elem.find(key);
+            return (v && v->isBool()) ? v->asBool(fallback) : fallback;
         };
 
         info.connector   = getStr("name", "eDP-1");
         info.vendor      = getStr("make", "Unknown");
         info.product     = getStr("model", "Monitor");
         info.serial      = getStr("serial", "0");
-        info.description = getStr("description", info.connector.c_str());
-        info.x           = json_object_has_member(obj, "x") ? static_cast<int32_t>(json_object_get_int_member(obj, "x")) : 0;
-        info.y           = json_object_has_member(obj, "y") ? static_cast<int32_t>(json_object_get_int_member(obj, "y")) : 0;
-        info.width       = json_object_has_member(obj, "width") ? static_cast<int32_t>(json_object_get_int_member(obj, "width")) : 1920;
-        info.height      = json_object_has_member(obj, "height") ? static_cast<int32_t>(json_object_get_int_member(obj, "height")) : 1080;
-        info.refreshRate = json_object_has_member(obj, "refreshRate") ? json_object_get_double_member(obj, "refreshRate") : 60.0;
-        info.scale       = json_object_has_member(obj, "scale") ? json_object_get_double_member(obj, "scale") : 1.0;
+        info.description = getStr("description", info.connector);
+        info.x           = getInt("x", 0);
+        info.y           = getInt("y", 0);
+        info.width       = getInt("width", 1920);
+        info.height      = getInt("height", 1080);
+        info.refreshRate = getDouble("refreshRate", 60.0);
+        info.scale       = getDouble("scale", 1.0);
         if (info.scale <= 0.1)
             info.scale = 1.0;
-        info.transform  = json_object_has_member(obj, "transform") ? static_cast<uint32_t>(json_object_get_int_member(obj, "transform")) : 0;
-        info.focused    = json_object_has_member(obj, "focused") ? (json_object_get_boolean_member(obj, "focused") != FALSE) : false;
-        info.dpmsStatus = json_object_has_member(obj, "dpmsStatus") ? (json_object_get_boolean_member(obj, "dpmsStatus") != FALSE) : true;
+        info.transform  = static_cast<uint32_t>(std::max<int32_t>(0, getInt("transform", 0)));
+        info.focused    = getBool("focused", false);
+        info.dpmsStatus = getBool("dpmsStatus", true);
         info.isBuiltin  = isBuiltinConnector(info.connector);
 
         MonitorMode cur;
@@ -161,17 +195,15 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
         cur.isPreferred = true;
         info.modes.push_back(cur);
 
-        if (json_object_has_member(obj, "availableModes")) {
-            JsonArray* modesArr = json_object_get_array_member(obj, "availableModes");
-            if (modesArr) {
-                guint mlen = json_array_get_length(modesArr);
-                for (guint m = 0; m < mlen; ++m) {
-                    const char* mstr = json_array_get_string_element(modesArr, m);
+        if (const auto* modesVal = elem.find("availableModes")) {
+            if (const auto* modesArr = modesVal->asArray()) {
+                for (const auto& mval : *modesArr) {
+                    const auto* mstr = mval.asStringPtr();
                     if (!mstr)
                         continue;
                     int    mw = 0, mh = 0;
                     double mr = 0.0;
-                    if (std::sscanf(mstr, "%dx%d@%lf", &mw, &mh, &mr) == 3 && mw > 0 && mh > 0 && mr > 0.0) {
+                    if (parseModeString(*mstr, mw, mh, mr)) {
                         bool dup = false;
                         for (const auto& existing : info.modes) {
                             if (existing.width == mw && existing.height == mh && std::fabs(existing.refreshRate - mr) < 0.05) {
@@ -197,7 +229,6 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
         result.push_back(std::move(info));
     }
 
-    g_object_unref(parser);
     return result;
 }
 
@@ -240,32 +271,21 @@ std::string queryActiveXkbLayout() {
     if (raw.empty())
         return "us";
 
-    GError*     err    = nullptr;
-    JsonParser* parser = json_parser_new();
-    if (!json_parser_load_from_data(parser, raw.c_str(), static_cast<gssize>(raw.size()), &err)) {
-        if (err)
-            g_error_free(err);
-        g_object_unref(parser);
+    auto parsed = mini_json::parse(raw);
+    if (!parsed || !parsed->isObject())
         return "us";
-    }
 
     std::string layout = "us";
-    JsonNode*   root   = json_parser_get_root(parser);
-    if (root && JSON_NODE_HOLDS_OBJECT(root)) {
-        JsonObject* robj = json_node_get_object(root);
-        if (robj && json_object_has_member(robj, "keyboards")) {
-            JsonArray* kbs = json_object_get_array_member(robj, "keyboards");
-            if (kbs) {
-                guint klen = json_array_get_length(kbs);
-                for (guint i = 0; i < klen; ++i) {
-                    JsonObject* kb = json_array_get_object_element(kbs, i);
-                    if (!kb)
-                        continue;
-                    bool isMain = json_object_has_member(kb, "main") && json_object_get_boolean_member(kb, "main");
-                    if (isMain && json_object_has_member(kb, "layout")) {
-                        const char* l = json_object_get_string_member(kb, "layout");
-                        if (l && *l) {
-                            layout = l;
+    if (const auto* kbsVal = parsed->find("keyboards")) {
+        if (const auto* kbs = kbsVal->asArray()) {
+            for (const auto& kb : *kbs) {
+                if (!kb.isObject())
+                    continue;
+                const auto* mainVal = kb.find("main");
+                if (mainVal && mainVal->asBool(false)) {
+                    if (const auto* lVal = kb.find("layout")) {
+                        if (const auto* lStr = lVal->asStringPtr(); lStr && !lStr->empty()) {
+                            layout     = *lStr;
                             auto comma = layout.find(',');
                             if (comma != std::string::npos)
                                 layout = layout.substr(0, comma);
@@ -276,7 +296,6 @@ std::string queryActiveXkbLayout() {
             }
         }
     }
-    g_object_unref(parser);
     return layout.empty() ? "us" : layout;
 }
 

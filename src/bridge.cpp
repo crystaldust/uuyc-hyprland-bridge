@@ -280,16 +280,32 @@ const GDBusInterfaceVTable kScStreamVTable = {
 };
 
 gboolean hyprEventCallback(gint, GIOCondition cond, gpointer userData) {
-    return static_cast<BridgeService*>(userData)->onHyprEventFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    try {
+        return static_cast<BridgeService*>(userData)->onHyprEventFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    } catch (...) {
+        return G_SOURCE_REMOVE;
+    }
 }
 
 gboolean pipeWireFdCallback(gint, GIOCondition cond, gpointer userData) {
-    return static_cast<BridgeService*>(userData)->onPipeWireFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    try {
+        return static_cast<BridgeService*>(userData)->onPipeWireFd(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    } catch (...) {
+        return G_SOURCE_REMOVE;
+    }
 }
 
 gboolean pipeWireKeepAwakeCallback(gpointer userData) {
-    static_cast<BridgeService*>(userData)->ensureMonitorsAwake(false);
+    try {
+        static_cast<BridgeService*>(userData)->ensureMonitorsAwake(false);
+    } catch (...) {
+    }
     return G_SOURCE_CONTINUE;
+}
+
+gboolean quitMainLoopIdleCallback(gpointer userData) {
+    g_main_loop_quit(static_cast<GMainLoop*>(userData));
+    return G_SOURCE_REMOVE;
 }
 
 void rearmOmarchyLockBlankAsync() {
@@ -357,6 +373,7 @@ struct BridgeService::PwWatchState {
     GSource*     fdSource        = nullptr;
     GSource*     keepAwakeSource = nullptr;
     bool         needsFlush      = false;
+    bool         pwInitialized   = false;
 
     std::set<uint32_t>                             trackedNodes;
     std::set<uint32_t>                             availableNodeGlobals;
@@ -396,17 +413,20 @@ void BridgeService::initPipeWireWatch() {
     if (pwWatch_ || !mainCtx_)
         return;
 
-    static std::once_flag s_pwInitOnce;
-    std::call_once(s_pwInitOnce, []() { pw_init(nullptr, nullptr); });
+    pw_init(nullptr, nullptr);
 
     auto state = std::make_unique<PwWatchState>();
-    state->loop = pw_loop_new(nullptr);
-    if (!state->loop)
+    state->pwInitialized = true;
+    state->loop          = pw_loop_new(nullptr);
+    if (!state->loop) {
+        pw_deinit();
         return;
+    }
 
     state->context = pw_context_new(state->loop, nullptr, 0);
     if (!state->context) {
         pw_loop_destroy(state->loop);
+        pw_deinit();
         return;
     }
 
@@ -414,6 +434,7 @@ void BridgeService::initPipeWireWatch() {
     if (!state->core) {
         pw_context_destroy(state->context);
         pw_loop_destroy(state->loop);
+        pw_deinit();
         return;
     }
 
@@ -422,6 +443,7 @@ void BridgeService::initPipeWireWatch() {
         pw_core_disconnect(state->core);
         pw_context_destroy(state->context);
         pw_loop_destroy(state->loop);
+        pw_deinit();
         return;
     }
 
@@ -502,7 +524,10 @@ void BridgeService::shutdownPipeWireWatch() {
         pwWatch_->loop = nullptr;
     }
 
+    bool doDeinit = pwWatch_->pwInitialized;
     pwWatch_.reset();
+    if (doDeinit)
+        pw_deinit();
 }
 
 bool BridgeService::onPipeWireFd(GIOCondition cond) {
@@ -641,6 +666,11 @@ void BridgeService::start() {
     if (!running_.compare_exchange_strong(expected, true))
         return;
 
+    {
+        std::lock_guard<std::mutex> lk(loopMtx_);
+        stopRequested_ = false;
+    }
+
     worker_ = std::thread([this]() {
         try {
             workerLoop();
@@ -656,10 +686,17 @@ void BridgeService::stop() {
 
     {
         std::lock_guard<std::mutex> lk(loopMtx_);
-        if (mainLoop_)
-            g_main_loop_quit(mainLoop_);
-        if (mainCtx_)
+        stopRequested_ = true;
+        if (mainLoop_ && mainCtx_) {
+            GSource* quitSrc = g_idle_source_new();
+            g_source_set_priority(quitSrc, G_PRIORITY_HIGH);
+            g_source_set_callback(quitSrc, quitMainLoopIdleCallback, g_main_loop_ref(mainLoop_),
+                                  reinterpret_cast<GDestroyNotify>(g_main_loop_unref));
+            g_source_attach(quitSrc, mainCtx_);
+            g_source_unref(quitSrc);
+        } else if (mainCtx_) {
             g_main_context_wakeup(mainCtx_);
+        }
     }
 
     if (worker_.joinable())
@@ -892,7 +929,13 @@ void BridgeService::workerLoop() {
                 requestBusName(conn_, "org.gnome.Mutter.ScreenCast");
                 connectHyprEventSocket();
                 initPipeWireWatch();
-                g_main_loop_run(loop);
+                bool shouldRun = false;
+                {
+                    std::lock_guard<std::mutex> lk(loopMtx_);
+                    shouldRun = !stopRequested_;
+                }
+                if (shouldRun)
+                    g_main_loop_run(loop);
                 releaseBusName(conn_, "org.gnome.Mutter.ScreenCast");
                 releaseBusName(conn_, "org.gnome.Mutter.RemoteDesktop");
                 releaseBusName(conn_, "org.gnome.Mutter.DisplayConfig");

@@ -103,7 +103,11 @@ const wl_output_listener kOutputListener = {
 };
 
 gboolean waylandFdCallback(gint, GIOCondition cond, gpointer userData) {
-    return static_cast<VirtualInput*>(userData)->onWaylandFdReady(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    try {
+        return static_cast<VirtualInput*>(userData)->onWaylandFdReady(cond) ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    } catch (...) {
+        return G_SOURCE_REMOVE;
+    }
 }
 
 } // namespace

@@ -103,9 +103,10 @@ class BridgeService {
     std::atomic<bool> running_{false};
     std::thread       worker_;
 
-    std::mutex  loopMtx_;
-    GMainContext* mainCtx_  = nullptr;
-    GMainLoop*    mainLoop_ = nullptr;
+    std::mutex    loopMtx_;
+    bool          stopRequested_ = false;
+    GMainContext* mainCtx_       = nullptr;
+    GMainLoop*    mainLoop_      = nullptr;
 
     GDBusConnection* conn_ = nullptr;
     GDBusNodeInfo*   displayNode_   = nullptr;

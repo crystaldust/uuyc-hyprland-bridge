@@ -71,7 +71,7 @@ hyprctl plugin load /usr/lib/uuyc-hyprland-bridge/uuyc-hyprland-bridge.so
 
 - `hyprland` (headers & `hyprland.pc`)
 - `xdg-desktop-portal-hyprland` & `pipewire` / `libpipewire` (`libpipewire-0.3.pc`, screen capture & stream-state DPMS wake)
-- `glib2`, `json-glib`, `wayland`, `libxkbcommon`
+- `glib2`, `wayland`, `libxkbcommon`
 - `cmake`, `pkgconf`
 
 ### Build & Install
