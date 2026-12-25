@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(uuyc-hyprland-bridge VERSION 0.1.2 LANGUAGES C CXX)
+project(uuyc-hyprland-bridge VERSION 0.1.3 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 

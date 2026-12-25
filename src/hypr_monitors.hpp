@@ -36,6 +36,14 @@ struct MonitorInfo {
 
 std::string              resolveHyprlandSocketDir();
 std::vector<MonitorInfo> queryHyprlandMonitors();
+bool                     queryHyprlandXWaylandForceZeroScaling();
+void                     computeMonitorStreamTargetSize(int32_t physWidth, int32_t physHeight, double scale,
+                                                        uint32_t transform, bool xwaylandForceZeroScaling,
+                                                        int32_t& outWidth, int32_t& outHeight);
+void                     mapStreamCoordsToLogical(double streamX, double streamY, int32_t physWidth, int32_t physHeight,
+                                                  double scale, uint32_t transform, bool xwaylandForceZeroScaling,
+                                                  double& outLogicalW, double& outLogicalH,
+                                                  double& outLocalLogicalX, double& outLocalLogicalY);
 bool                     wakeHyprlandMonitorsIfNeeded();
 std::string              queryActiveXkbLayout();
 

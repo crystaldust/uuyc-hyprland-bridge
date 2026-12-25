@@ -23,7 +23,8 @@
 namespace {
 
 // Mirrors the complete structure returned by `hyprctl monitors all -j` on Hyprland 0.57.2.
-std::string buildMonitorsJson(bool activeDpms, bool includeDisabledOffMonitor) {
+std::string buildMonitorsJson(bool activeDpms, bool includeDisabledOffMonitor, int width = 1920, int height = 1080,
+                              double scale = 1.0) {
     std::string first = std::format(R"JSON({{
     "id": 0,
     "name": "eDP-1",
@@ -31,8 +32,8 @@ std::string buildMonitorsJson(bool activeDpms, bool includeDisabledOffMonitor) {
     "make": "BOE",
     "model": "0x07B6",
     "serial": "",
-    "width": 1920,
-    "height": 1080,
+    "width": {},
+    "height": {},
     "physicalWidth": 380,
     "physicalHeight": 210,
     "refreshRate": 144.00000,
@@ -41,7 +42,7 @@ std::string buildMonitorsJson(bool activeDpms, bool includeDisabledOffMonitor) {
     "activeWorkspace": {{ "address": "1", "id": 1, "type": "normal", "name": "1" }},
     "specialWorkspace": {{ "address": "", "type": "", "name": "" }},
     "reserved": [0, 26, 0, 0],
-    "scale": 1.0,
+    "scale": {:.2f},
     "transform": 0,
     "focused": true,
     "dpmsStatus": {},
@@ -49,9 +50,9 @@ std::string buildMonitorsJson(bool activeDpms, bool includeDisabledOffMonitor) {
     "disabled": false,
     "currentFormat": "XRGB8888",
     "mirrorOf": "none",
-    "availableModes": ["1920x1080@144.00Hz", "1920x1080@60.00Hz"]
+    "availableModes": ["{}x{}@144.00Hz", "{}x{}@60.00Hz"]
 }})JSON",
-                                    activeDpms ? "true" : "false");
+                                    width, height, scale, activeDpms ? "true" : "false", width, height, width, height);
 
     if (!includeDisabledOffMonitor)
         return "[" + first + "]";
@@ -122,6 +123,21 @@ class FakeHyprlandIpcServer {
         dpmsCommands_.clear();
     }
 
+    void setGeometry(int width, int height, double scale, bool xwaylandForceZeroScaling = true) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        width_                    = width;
+        height_                   = height;
+        scale_                    = scale;
+        xwaylandForceZeroScaling_ = xwaylandForceZeroScaling;
+    }
+
+    void emitHyprEvent(const std::string& line) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (int fd : eventClients_) {
+            ::send(fd, line.data(), line.size(), MSG_NOSIGNAL);
+        }
+    }
+
     bool dpmsOn() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return dpmsOn_;
@@ -163,8 +179,10 @@ class FakeHyprlandIpcServer {
 
             if (pfds[1].revents & POLLIN) {
                 int cfd = ::accept4(listenFd2_, nullptr, nullptr, SOCK_CLOEXEC);
-                if (cfd >= 0)
+                if (cfd >= 0) {
+                    std::lock_guard<std::mutex> lk(mtx_);
                     eventClients_.push_back(cfd);
+                }
             }
 
             if (pfds[0].revents & POLLIN) {
@@ -185,9 +203,13 @@ class FakeHyprlandIpcServer {
 
     std::string handleCommand(const std::string& cmd) {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (cmd.find("getoption xwayland:force_zero_scaling") != std::string::npos) {
+            return std::format(R"({{"option":"xwayland:force_zero_scaling","int":{},"set":true}})",
+                               xwaylandForceZeroScaling_ ? 1 : 0);
+        }
         if (cmd.find("monitors") != std::string::npos) {
             ++monitorsQueryCount_;
-            return buildMonitorsJson(dpmsOn_, includeDisabledOffMonitor_);
+            return buildMonitorsJson(dpmsOn_, includeDisabledOffMonitor_, width_, height_, scale_);
         }
         if (cmd == "j/devices") {
             return R"({"keyboards":[{"main":true,"layout":"us"}]})";
@@ -222,6 +244,10 @@ class FakeHyprlandIpcServer {
     bool                     dpmsOn_                    = true;
     bool                     rejectLuaDpms_             = false;
     bool                     includeDisabledOffMonitor_ = false;
+    int                      width_                     = 1920;
+    int                      height_                    = 1080;
+    double                   scale_                     = 1.0;
+    bool                     xwaylandForceZeroScaling_  = true;
     size_t                   monitorsQueryCount_        = 0;
     std::vector<std::string> dpmsCommands_;
 };
@@ -351,9 +377,10 @@ class FakePortalImpl {
 };
 
 struct RealPwVideoHarness {
-    pw_thread_loop* loop     = nullptr;
-    pw_stream*      producer = nullptr;
-    pw_stream*      consumer = nullptr;
+    pw_thread_loop* loop           = nullptr;
+    pw_stream*      producer       = nullptr;
+    pw_stream*      consumer       = nullptr;
+    pw_stream*      cursorConsumer = nullptr;
     spa_hook        prodHook{};
     spa_hook        consHook{};
     std::atomic<uint32_t> nodeId{0};
@@ -436,12 +463,55 @@ struct RealPwVideoHarness {
         pw_thread_loop_unlock(loop);
     }
 
+    bool connectPassiveCursorConsumer() {
+        if (!loop || nodeId.load() == 0)
+            return false;
+        pw_thread_loop_lock(loop);
+        static pw_stream_events s_curEvents{};
+        s_curEvents.version  = PW_VERSION_STREAM_EVENTS;
+        pw_properties* props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video",
+                                                 PW_KEY_MEDIA_CATEGORY, "Capture",
+                                                 PW_KEY_MEDIA_CLASS, "Stream/Input/Video",
+                                                 PW_KEY_MEDIA_ROLE, "Screen",
+                                                 PW_KEY_MEDIA_NAME, "nrd-wayland-cursor",
+                                                 PW_KEY_NODE_NAME, "uuyc_server",
+                                                 nullptr);
+        cursorConsumer = pw_stream_new_simple(pw_thread_loop_get_loop(loop), "nrd-wayland-cursor", props, &s_curEvents, this);
+
+        uint8_t            buf[512];
+        spa_pod_builder    b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+        spa_video_info_raw info{};
+        info.format              = SPA_VIDEO_FORMAT_BGRx;
+        info.size                = {64, 64};
+        info.framerate           = {30, 1};
+        const spa_pod* params[1] = {spa_format_video_raw_build(&b, SPA_PARAM_EnumFormat, &info)};
+
+        int rc = pw_stream_connect(cursorConsumer, PW_DIRECTION_INPUT, nodeId.load(),
+                                   static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+                                   params, 1);
+        pw_thread_loop_unlock(loop);
+        return rc == 0;
+    }
+
+    void disconnectPassiveCursorConsumer() {
+        if (!loop || !cursorConsumer)
+            return;
+        pw_thread_loop_lock(loop);
+        pw_stream_destroy(cursorConsumer);
+        cursorConsumer = nullptr;
+        pw_thread_loop_unlock(loop);
+    }
+
     ~RealPwVideoHarness() {
         if (loop) {
             pw_thread_loop_lock(loop);
             if (consumer) {
                 pw_stream_destroy(consumer);
                 consumer = nullptr;
+            }
+            if (cursorConsumer) {
+                pw_stream_destroy(cursorConsumer);
+                cursorConsumer = nullptr;
             }
             if (producer) {
                 pw_stream_destroy(producer);
@@ -605,6 +675,9 @@ int main() {
         bus, "org.gnome.Mutter.ScreenCast", scPath.c_str(),
         "org.gnome.Mutter.ScreenCast.Session", "RecordMonitor",
         g_variant_new("(sa{sv})", "eDP-1", &recOpts), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr);
+    const char* stPathC = nullptr;
+    g_variant_get(stRes, "(&o)", &stPathC);
+    std::string stPath = stPathC ? stPathC : "";
     g_variant_unref(stRes);
 
     GError*   startErr = nullptr;
@@ -648,6 +721,138 @@ int main() {
               "testPipeWireNodeRunningWakesDpmsWithoutNewDbusCall",
               std::format("connected={} dpmsOn={} cmdCount={}", connected, fakeHypr.dpmsOn(), cmds.size()));
         pwHarness.disconnectConsumer();
+    }
+
+    // Helper replicating uuyc_server MutterDesktopAccess::refreshStreamGeometry (0x2bcfb0)
+    auto queryEffectiveTargetGeometry = [&](int32_t& outW, int32_t& outH, double& outScale, uint32_t& outLayoutMode) -> bool {
+        GVariant* disp = callGetCurrentState(bus);
+        if (!disp)
+            return false;
+        GVariant* logicalArr = g_variant_get_child_value(disp, 2);
+        GVariant* dispProps  = g_variant_get_child_value(disp, 3);
+        uint32_t  layoutMode = 0;
+        g_variant_lookup(dispProps, "layout-mode", "u", &layoutMode);
+        double logicalScale = 1.0;
+        if (g_variant_n_children(logicalArr) > 0) {
+            GVariant* firstLogical = g_variant_get_child_value(logicalArr, 0);
+            GVariant* scaleV       = g_variant_get_child_value(firstLogical, 2);
+            logicalScale           = g_variant_get_double(scaleV);
+            g_variant_unref(scaleV);
+            g_variant_unref(firstLogical);
+        }
+        g_variant_unref(dispProps);
+        g_variant_unref(logicalArr);
+        g_variant_unref(disp);
+
+        GVariant* paramReply = g_dbus_connection_call_sync(
+            bus, "org.gnome.Mutter.ScreenCast", stPath.c_str(),
+            "org.freedesktop.DBus.Properties", "Get",
+            g_variant_new("(ss)", "org.gnome.Mutter.ScreenCast.Stream", "Parameters"),
+            G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, nullptr);
+        if (!paramReply)
+            return false;
+        GVariant* paramDict = nullptr;
+        g_variant_get(paramReply, "(v)", &paramDict);
+        int32_t streamW = 0, streamH = 0;
+        g_variant_lookup(paramDict, "size", "(ii)", &streamW, &streamH);
+        g_variant_unref(paramDict);
+        g_variant_unref(paramReply);
+
+        double effScale = (layoutMode == 1) ? logicalScale : 1.0;
+        outW            = static_cast<int32_t>(std::lround(static_cast<double>(streamW) * effScale));
+        outH            = static_cast<int32_t>(std::lround(static_cast<double>(streamH) * effScale));
+        outScale        = logicalScale;
+        outLayoutMode   = layoutMode;
+        return true;
+    };
+
+    // Test 5b: Dynamic fractional scaling (1.0 -> 1.25 -> 1366x768@1.5 -> scaled XWayland) matches XWayland ScreenInfo
+    {
+        fakeHypr.setGeometry(1920, 1080, 1.25, /*xwaylandForceZeroScaling=*/true);
+        fakeHypr.emitHyprEvent("configreloaded>>\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        int32_t  tw = 0, th = 0;
+        double   sc = 0.0;
+        uint32_t lm = 0;
+        bool     ok = queryEffectiveTargetGeometry(tw, th, sc, lm);
+        check(ok && tw == 1920 && th == 1080 && std::abs(sc - 1.25) < 0.01,
+              "testFractionalScale125MatchesUnscaledXWaylandGeometry",
+              std::format("ok={} target={}x{} scale={} layoutMode={}", ok, tw, th, sc, lm));
+
+        fakeHypr.setGeometry(1366, 768, 1.5, /*xwaylandForceZeroScaling=*/true);
+        fakeHypr.emitHyprEvent("configreloaded>>\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ok = queryEffectiveTargetGeometry(tw, th, sc, lm);
+        check(ok && tw == 1366 && th == 768 && std::abs(sc - 1.5) < 0.01,
+              "testFractionalScaleNonDivisible1366x768At15ExactMatch",
+              std::format("ok={} target={}x{} scale={} layoutMode={}", ok, tw, th, sc, lm));
+
+        fakeHypr.setGeometry(1920, 1080, 1.25, /*xwaylandForceZeroScaling=*/false);
+        fakeHypr.emitHyprEvent("configreloaded>>\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ok = queryEffectiveTargetGeometry(tw, th, sc, lm);
+        check(ok && tw == 1536 && th == 864 && std::abs(sc - 1.25) < 0.01,
+              "testFractionalScale125MatchesScaledXWaylandGeometry",
+              std::format("ok={} target={}x{} scale={} layoutMode={}", ok, tw, th, sc, lm));
+
+        fakeHypr.setGeometry(1920, 1080, 1.0, /*xwaylandForceZeroScaling=*/true);
+        fakeHypr.emitHyprEvent("configreloaded>>\n");
+
+        // Verify pointer mapping from physical stream coordinates [0..1920)x[0..1080) to logical [0..1536)x[0..864)
+        double lw = 0.0, lh = 0.0, lx = 0.0, ly = 0.0;
+        uuyc_bridge::mapStreamCoordsToLogical(960.0, 540.0, 1920, 1080, 1.25, 0, true, lw, lh, lx, ly);
+        check(std::abs(lw - 1536.0) < 0.01 && std::abs(lh - 864.0) < 0.01 &&
+                  std::abs(lx - 768.0) < 0.01 && std::abs(ly - 432.0) < 0.01,
+              "testFractionalScalePointerMappingPhysicalToLogical",
+              std::format("logical={}x{} mapped=({},{})", lw, lh, lx, ly));
+    }
+
+    // Test 5c: Persistent passive nrd-wayland-cursor stream must NOT keep DPMS awake when idle,
+    //          AND must NOT prevent real video consumers from waking DPMS (or recovering from 5s lock blanker)
+    {
+        bool cursorConnected = pwHarness.connectPassiveCursorConsumer();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        fakeHypr.setState(/*dpmsOn=*/false, /*rejectLuaDpms=*/false);
+
+        // Wait past the 2s keep-awake interval: passive nrd-wayland-cursor alone must allow DPMS to stay off
+        std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+        check(cursorConnected && !fakeHypr.dpmsOn(),
+              "testPassiveCursorStreamAllowsIdleDpmsOff",
+              std::format("cursorConnected={} dpmsOn={} cmds={}", cursorConnected, fakeHypr.dpmsOn(),
+                          fakeHypr.dpmsCommands().size()));
+
+        // Now connect real video consumer while nrd-wayland-cursor is ALREADY holding the producer node RUNNING
+        fakeHypr.setState(/*dpmsOn=*/false, /*rejectLuaDpms=*/false);
+        bool videoConnected = pwHarness.connectConsumer();
+        for (int i = 0; i < 40 && !fakeHypr.dpmsOn(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        check(videoConnected && fakeHypr.dpmsOn(),
+              "testRealVideoConsumerWakesDpmsWhileCursorStreamAlreadyRunning",
+              std::format("videoConnected={} dpmsOn={} cmds={}", videoConnected, fakeHypr.dpmsOn(),
+                          fakeHypr.dpmsCommands().size()));
+
+        // Simulate Omarchy's 5s lock-screen idle monitor firing dpms>>0 mid-stream: should wake immediately (<500ms)
+        fakeHypr.setState(/*dpmsOn=*/false, /*rejectLuaDpms=*/false);
+        fakeHypr.emitHyprEvent("dpms>>0,eDP-1\n");
+        for (int i = 0; i < 15 && !fakeHypr.dpmsOn(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        check(fakeHypr.dpmsOn(),
+              "testLockScreenDpmsBlankRewakesImmediatelyDuringActiveVideoStream",
+              std::format("dpmsOn={} cmds={}", fakeHypr.dpmsOn(), fakeHypr.dpmsCommands().size()));
+
+        // Disconnect real video consumer while keeping nrd-wayland-cursor attached: DPMS must be allowed to sleep again
+        pwHarness.disconnectConsumer();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        fakeHypr.setState(/*dpmsOn=*/false, /*rejectLuaDpms=*/false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+        check(!fakeHypr.dpmsOn(),
+              "testDpmsAllowedToSleepAfterVideoConsumerDisconnectsWithCursorRemaining",
+              std::format("dpmsOn={} cmds={}", fakeHypr.dpmsOn(), fakeHypr.dpmsCommands().size()));
+
+        pwHarness.disconnectPassiveCursorConsumer();
     }
 
     svc.stop();

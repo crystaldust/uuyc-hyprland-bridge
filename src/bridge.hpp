@@ -44,6 +44,8 @@ class BridgeService {
     bool onPipeWireFd(GIOCondition cond);
     void ensureMonitorsAwake(bool throttled = false);
     void updatePipeWireKeepAwake();
+    bool hasActiveVideoConsumer() const;
+    void onRearmLockBlankTimeout();
 
   private:
     struct PwWatchState;
@@ -61,6 +63,7 @@ class BridgeService {
         int32_t     width         = 1920;
         int32_t     height        = 1080;
         double      scale         = 1.0;
+        uint32_t    transform     = 0;
         guint       regId         = 0;
         bool        started       = false;
         bool        stopped       = false;
@@ -94,6 +97,7 @@ class BridgeService {
     void stopRdSession(const std::string& rdPath, bool emitClosed);
     void connectHyprEventSocket();
     void refreshCachedMonitors();
+    void syncStreamsFromMonitors();
     void initPipeWireWatch();
     void shutdownPipeWireWatch();
     void trackPipeWireNode(uint32_t nodeId);
@@ -123,8 +127,9 @@ class BridgeService {
     int      hyprEventFd_     = -1;
     GSource* hyprEventSource_ = nullptr;
 
-    uint32_t                 displaySerial_ = 1;
-    uint64_t                 nextId_        = 1;
+    uint32_t                 displaySerial_            = 1;
+    uint64_t                 nextId_                   = 1;
+    bool                     xwaylandForceZeroScaling_ = true;
     std::vector<MonitorInfo> cachedMonitors_;
 
     std::map<std::string, std::unique_ptr<RdSessionState>> rdSessions_;

@@ -1,6 +1,7 @@
 #include "hypr_monitors.hpp"
 #include "mini_json.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -230,6 +231,64 @@ std::vector<MonitorInfo> queryHyprlandMonitors() {
     }
 
     return result;
+}
+
+bool queryHyprlandXWaylandForceZeroScaling() {
+    std::string dir = resolveHyprlandSocketDir();
+    if (dir.empty())
+        return true;
+
+    std::string raw = requestHyprSocket(dir + "/.socket.sock", "j/getoption xwayland:force_zero_scaling");
+    if (raw.empty())
+        return true;
+
+    auto parsed = mini_json::parse(raw);
+    if (!parsed || !parsed->isObject())
+        return true;
+
+    if (const auto* intVal = parsed->find("int"); intVal && intVal->isNumber())
+        return intVal->asInt(1) != 0;
+
+    if (const auto* boolVal = parsed->find("bool"); boolVal && boolVal->isBool())
+        return boolVal->asBool(true);
+
+    return true;
+}
+
+void computeMonitorStreamTargetSize(int32_t physWidth, int32_t physHeight, double scale, uint32_t transform,
+                                    bool xwaylandForceZeroScaling, int32_t& outWidth, int32_t& outHeight) {
+    bool    rotated = (transform % 2u) == 1u;
+    int32_t effW    = std::max<int32_t>(1, rotated ? physHeight : physWidth);
+    int32_t effH    = std::max<int32_t>(1, rotated ? physWidth : physHeight);
+
+    if (xwaylandForceZeroScaling) {
+        outWidth  = effW;
+        outHeight = effH;
+        return;
+    }
+
+    double sc = (scale > 0.1) ? scale : 1.0;
+    outWidth  = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<double>(effW) / sc)));
+    outHeight = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<double>(effH) / sc)));
+}
+
+void mapStreamCoordsToLogical(double streamX, double streamY, int32_t physWidth, int32_t physHeight, double scale,
+                              uint32_t transform, bool xwaylandForceZeroScaling, double& outLogicalW,
+                              double& outLogicalH, double& outLocalLogicalX, double& outLocalLogicalY) {
+    bool    rotated = (transform % 2u) == 1u;
+    int32_t effW    = std::max<int32_t>(1, rotated ? physHeight : physWidth);
+    int32_t effH    = std::max<int32_t>(1, rotated ? physWidth : physHeight);
+    double  sc      = (scale > 0.1) ? scale : 1.0;
+
+    outLogicalW = static_cast<double>(effW) / sc;
+    outLogicalH = static_cast<double>(effH) / sc;
+
+    int32_t targetW = effW;
+    int32_t targetH = effH;
+    computeMonitorStreamTargetSize(physWidth, physHeight, sc, transform, xwaylandForceZeroScaling, targetW, targetH);
+
+    outLocalLogicalX = (targetW > 0) ? (streamX * outLogicalW / static_cast<double>(targetW)) : streamX;
+    outLocalLogicalY = (targetH > 0) ? (streamY * outLogicalH / static_cast<double>(targetH)) : streamY;
 }
 
 bool wakeHyprlandMonitorsIfNeeded() {
